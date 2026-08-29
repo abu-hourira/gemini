@@ -1,17 +1,111 @@
-"""HTTP server: OpenAI-compatible API endpoints."""
+"""HTTP server: OpenAI-compatible API endpoints with health check, metrics, and admin endpoints."""
 import json
 import time
 import uuid
 import re
+import threading
+import signal
+import sys
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
+from typing import Dict, Any, List
+from collections import defaultdict
 
 from .config import CONFIG
 from .models import MODELS, resolve_model
-from .gemini import generate, generate_stream, log
+from .gemini import (
+    generate, generate_stream, log, get_cookie_stats, get_bl_info,
+    close_httpx_client, start_bl_auto_update, stop_bl_auto_update
+)
 from .tools import messages_to_prompt, parse_tool_calls, google_contents_to_prompt, parse_google_function_calls
 from .multimodal import detect_image_mime, fetch_image_bytes, upload_image
 from . import __version__
+
+
+# ─── Metrics Collection ───
+
+class MetricsCollector:
+    """Thread-safe metrics collector for Prometheus-compatible output."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._counters: Dict[str, int] = defaultdict(int)
+        self._histograms: Dict[str, List[float]] = defaultdict(list)
+        self._gauges: Dict[str, float] = {}
+        self._start_time = time.time()
+
+    def inc_counter(self, name: str, labels: Dict[str, str] = None, value: int = 1):
+        key = self._make_key(name, labels)
+        with self._lock:
+            self._counters[key] += value
+
+    def observe_histogram(self, name: str, value: float, labels: Dict[str, str] = None):
+        key = self._make_key(name, labels)
+        with self._lock:
+            self._histograms[key].append(value)
+            # Keep only last 1000 observations per metric
+            if len(self._histograms[key]) > 1000:
+                self._histograms[key] = self._histograms[key][-1000:]
+
+    def set_gauge(self, name: str, value: float, labels: Dict[str, str] = None):
+        key = self._make_key(name, labels)
+        with self._lock:
+            self._gauges[key] = value
+
+    def _make_key(self, name: str, labels: Dict[str, str] = None) -> str:
+        if not labels:
+            return name
+        label_str = ",".join(f'{k}="{v}"' for k, v in sorted(labels.items()))
+        return f'{name}{{{label_str}}}'
+
+    def get_prometheus_output(self) -> str:
+        """Generate Prometheus text format output."""
+        lines = []
+        with self._lock:
+            # Counters
+            for key, value in self._counters.items():
+                lines.append(f"# TYPE {key.split('{')[0]} counter")
+                lines.append(f"{key} {value}")
+
+            # Histograms (summary)
+            for key, values in self._histograms.items():
+                if not values:
+                    continue
+                base_name = key.split('{')[0]
+                lines.append(f"# TYPE {base_name} summary")
+                count = len(values)
+                sum_val = sum(values)
+                lines.append(f'{key}_count {count}')
+                lines.append(f'{key}_sum {sum_val}')
+                # Quantiles
+                sorted_vals = sorted(values)
+                for q in [0.5, 0.9, 0.95, 0.99]:
+                    idx = int(q * (count - 1))
+                    lines.append(f'{key}{{quantile="{q}"}} {sorted_vals[idx]}')
+
+            # Gauges
+            for key, value in self._gauges.items():
+                lines.append(f"# TYPE {key.split('{')[0]} gauge")
+                lines.append(f"{key} {value}")
+
+            # Process metrics
+            lines.append(f"# TYPE process_uptime_seconds gauge")
+            lines.append(f"process_uptime_seconds {time.time() - self._start_time}")
+
+        return "\n".join(lines) + "\n"
+
+    def get_json(self) -> Dict[str, Any]:
+        """Get metrics as JSON."""
+        with self._lock:
+            return {
+                "counters": dict(self._counters),
+                "histograms": {k: {"count": len(v), "sum": sum(v)} for k, v in self._histograms.items()},
+                "gauges": dict(self._gauges),
+                "uptime_seconds": time.time() - self._start_time,
+            }
+
+
+_metrics = MetricsCollector()
 
 
 def _usage(prompt: str, text: str) -> dict:
@@ -43,7 +137,15 @@ def _upload_images(images: list) -> list:
     return file_refs if file_refs else None
 
 
+# ─── Request Handler ───
+
 class GeminiHandler(BaseHTTPRequestHandler):
+    # Class-level stats for request tracking
+    _active_requests = 0
+    _active_lock = threading.Lock()
+    _request_count = 0
+    _request_lock = threading.Lock()
+
     def log_message(self, fmt, *args):
         client_ip = self.client_address[0] if self.client_address else "-"
         log(f"{client_ip} {fmt % args}")
@@ -123,42 +225,81 @@ class GeminiHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
+        start_time = time.time()
+        path = self.path.split("?")[0]
+
+        # Track active requests
+        with self._active_lock:
+            GeminiHandler._active_requests += 1
+        with self._request_lock:
+            GeminiHandler._request_count += 1
+
         try:
-            if self.path.startswith("/v1") and not self._authorized():
+            # Health check endpoints (no auth required)
+            if path in ("/healthz", "/health"):
+                self._handle_health()
+                return
+            if path == "/metrics":
+                self._handle_metrics()
+                return
+            if path == "/admin/cookies":
+                self._handle_cookie_stats()
+                return
+            if path == "/admin/bl":
+                self._handle_bl_info()
+                return
+
+            # Regular endpoints (require auth for /v1/)
+            if path.startswith("/v1") and not self._authorized():
                 self.send_json({"error": {"message": "invalid api key"}}, 401)
                 return
-            if self.path == "/v1/models":
+
+            if path == "/v1/models":
                 self.send_json({"object": "list", "data": [
                     {"id": n, "object": "model", "created": 1700000000,
                      "owned_by": "google", "description": c["desc"]}
                     for n, c in MODELS.items()
                 ]})
-            elif self.path.startswith("/v1beta/models"):
+            elif path.startswith("/v1beta/models"):
                 self.send_json({"models": [
                     {"name": f"models/{n}", "displayName": n, "description": c["desc"],
                      "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]}
                     for n, c in MODELS.items()
                 ]})
-            elif self.path == "/":
+            elif path == "/":
                 self.send_json({"status": "ok", "version": __version__, "models": list(MODELS.keys())})
             else:
                 self.send_json({"error": "not found"}, 404)
         except (BrokenPipeError, ConnectionResetError):
             pass
+        finally:
+            with self._active_lock:
+                GeminiHandler._active_requests -= 1
+            _metrics.observe_histogram("http_request_duration_seconds", time.time() - start_time,
+                                       {"method": "GET", "path": path})
+            _metrics.inc_counter("http_requests_total", {"method": "GET", "path": path})
 
     def do_POST(self):
+        start_time = time.time()
+        path = self.path.split("?")[0]
+
+        with self._active_lock:
+            GeminiHandler._active_requests += 1
+        with self._request_lock:
+            GeminiHandler._request_count += 1
+
         try:
-            if self.path.startswith("/v1") and not self._authorized():
+            if path.startswith("/v1") and not self._authorized():
                 self.send_json({"error": {"message": "invalid api key"}}, 401)
                 return
             body = self._read_request_body()
-            if self.path == "/v1/chat/completions":
+            if path == "/v1/chat/completions":
                 self._handle_chat(body)
-            elif self.path == "/v1/responses":
+            elif path == "/v1/responses":
                 self._handle_responses(body)
-            elif ":streamGenerateContent" in self.path:
+            elif ":streamGenerateContent" in path:
                 self._handle_google_generate(body, stream=True)
-            elif ":generateContent" in self.path:
+            elif ":generateContent" in path:
                 self._handle_google_generate(body, stream=False)
             else:
                 self.send_json({"error": "not found"}, 404)
@@ -166,12 +307,73 @@ class GeminiHandler(BaseHTTPRequestHandler):
             pass
         except Exception as e:
             log(f"POST error: {e}")
+            _metrics.inc_counter("http_requests_total", {"method": "POST", "path": path, "status": "500"})
             try:
                 self.send_json({"error": {"message": str(e)}}, 500)
             except:
                 pass
+        finally:
+            with self._active_lock:
+                GeminiHandler._active_requests -= 1
+            _metrics.observe_histogram("http_request_duration_seconds", time.time() - start_time,
+                                       {"method": "POST", "path": path})
+            _metrics.inc_counter("http_requests_total", {"method": "POST", "path": path, "status": "200"})
 
-    # ─── /v1/chat/completions ─────────────────────────────────────────────────
+    # ─── Admin Endpoints ───
+
+    def _handle_health(self):
+        """Health check endpoint for load balancers."""
+        cookie_stats = get_cookie_stats()
+        healthy_cookies = sum(1 for c in cookie_stats if c["healthy"])
+        total_cookies = len(cookie_stats)
+
+        # Determine health status
+        status = "healthy"
+        if total_cookies > 0 and healthy_cookies == 0:
+            status = "unhealthy"
+        elif total_cookies > 0 and healthy_cookies < total_cookies:
+            status = "degraded"
+
+        self.send_json({
+            "status": status,
+            "version": __version__,
+            "uptime_seconds": time.time() - _metrics._start_time,
+            "active_requests": GeminiHandler._active_requests,
+            "total_requests": GeminiHandler._request_count,
+            "cookies": {
+                "total": total_cookies,
+                "healthy": healthy_cookies,
+            },
+            "bl": get_bl_info(),
+        }, status=200 if status != "unhealthy" else 503)
+
+    def _handle_metrics(self):
+        """Prometheus metrics endpoint."""
+        if not CONFIG.get("metrics_enabled", True):
+            self.send_json({"error": "metrics disabled"}, 404)
+            return
+        output = _metrics.get_prometheus_output()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; version=0.0.4")
+        self.send_header("Content-Length", str(len(output)))
+        self.end_headers()
+        self.wfile.write(output.encode())
+
+    def _handle_cookie_stats(self):
+        """Cookie rotation statistics."""
+        if not self._authorized():
+            self.send_json({"error": {"message": "invalid api key"}}, 401)
+            return
+        self.send_json({"cookies": get_cookie_stats()})
+
+    def _handle_bl_info(self):
+        """BL version information."""
+        if not self._authorized():
+            self.send_json({"error": {"message": "invalid api key"}}, 401)
+            return
+        self.send_json(get_bl_info())
+
+    # ─── /v1/chat/completions ───
 
     def _handle_chat(self, body: bytes):
         req = self._parse_body(body)
@@ -261,7 +463,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
                           "total_tokens": (len(prompt)+len(text or ""))//4},
             })
 
-    # ─── /v1/responses (Codex CLI) ───────────────────────────────────────────
+    # ─── /v1/responses (Codex CLI) ───
 
     def _handle_responses(self, body: bytes):
         req = self._parse_body(body)
@@ -485,7 +687,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
                             "model": model_name, "output": output,
                             "usage": {"input_tokens": len(prompt)//4, "output_tokens": len(text or "")//4, "total_tokens": (len(prompt)+len(text or ""))//4}})
 
-    # ─── /v1beta/models (Google Gemini CLI) ──────────────────────────────────
+    # ─── /v1beta/models (Google Gemini CLI) ───
 
     def _handle_google_generate(self, body: bytes, stream: bool):
         req = self._parse_body(body)
@@ -591,6 +793,56 @@ class GeminiHandler(BaseHTTPRequestHandler):
             self.send_json(response_obj)
 
 
+# ─── Threaded Server with Graceful Shutdown ───
+
 class ThreadedServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    _shutdown_requested = False
+    _shutdown_lock = threading.Lock()
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._shutdown_timeout = CONFIG.get("graceful_shutdown_timeout_sec", 30)
+
+    def serve_forever(self, poll_interval=0.5):
+        """Override to support graceful shutdown."""
+        self._shutdown_requested = False
+        try:
+            super().serve_forever(poll_interval)
+        finally:
+            self._cleanup()
+
+    def shutdown(self):
+        """Graceful shutdown: stop accepting new connections, wait for active requests."""
+        with self._shutdown_lock:
+            if self._shutdown_requested:
+                return
+            self._shutdown_requested = True
+
+        log(f"Graceful shutdown initiated (timeout: {self._shutdown_timeout}s)...")
+
+        # Stop BL auto-update
+        stop_bl_auto_update()
+
+        # Close HTTP client connections
+        close_httpx_client()
+
+        # Wait for active requests to complete
+        deadline = time.time() + self._shutdown_timeout
+        while GeminiHandler._active_requests > 0:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                log(f"Shutdown timeout reached, {GeminiHandler._active_requests} requests still active")
+                break
+            log(f"Waiting for {GeminiHandler._active_requests} active requests... ({remaining:.1f}s)")
+            time.sleep(1)
+
+        # Call parent shutdown
+        super().shutdown()
+        log("Graceful shutdown complete")
+
+    def _cleanup(self):
+        """Cleanup on server stop."""
+        stop_bl_auto_update()
+        close_httpx_client()

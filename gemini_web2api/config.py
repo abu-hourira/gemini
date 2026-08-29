@@ -1,6 +1,7 @@
 """Configuration management."""
 import json
 import os
+from typing import Any, Dict, Optional
 
 DEFAULT_CONFIG = {
     "port": 8081,
@@ -14,15 +15,24 @@ DEFAULT_CONFIG = {
     "default_model": "gemini-3.6-flash",
     "log_requests": True,
     "cookie_file": None,
+    "cookie_dir": None,
     "proxy": None,
     "api_keys": [],
     "temporary_chats": False,
+    "bl_auto_update": True,
+    "bl_update_interval_sec": 3600,
+    "cookie_rotation_strategy": "round_robin",
+    "cookie_health_check": True,
+    "cookie_max_failures": 3,
+    "health_check_enabled": True,
+    "metrics_enabled": True,
+    "graceful_shutdown_timeout_sec": 30,
 }
 
-CONFIG = dict(DEFAULT_CONFIG)
+CONFIG: Dict[str, Any] = dict(DEFAULT_CONFIG)
 
 
-def load_config(path: str = None):
+def load_config(path: str = None) -> Dict[str, Any]:
     """Load config from JSON file."""
     if path and os.path.exists(path):
         with open(path) as f:
@@ -30,7 +40,7 @@ def load_config(path: str = None):
     return CONFIG
 
 
-def find_config():
+def find_config() -> Optional[str]:
     """Search for config file in standard locations."""
     for p in ["./config.json", os.path.expanduser("~/.config/gemini-web2api/config.json")]:
         if os.path.exists(p):

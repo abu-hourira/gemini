@@ -1,9 +1,14 @@
 __pycache__/
 *.pyc
+*.pyo
 config.json
 cookie.txt
 cookie.json
-.env
-.idea
-.DS_Store
+cookies/
+*.cookie
 gemini-auth.json
+.env
+.idea/
+.DS_Store
+server_out.txt
+server_err.txt
